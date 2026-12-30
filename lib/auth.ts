@@ -1,4 +1,9 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 
 export const SESSION_COOKIE_NAME = "creo_session";
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 8;
@@ -56,6 +61,7 @@ export function createSessionToken() {
 
   const payload = Buffer.from(
     JSON.stringify({
+      sessionId: randomUUID(),
       expiresAt: Date.now() + SESSION_MAX_AGE_SECONDS * 1000,
     })
   ).toString("base64url");
@@ -107,13 +113,43 @@ export function verifySessionToken(token: string | undefined) {
 }
 
 export function isAuthenticatedRequest(request: Request) {
-  const cookieHeader = request.headers.get("cookie");
-  const sessionCookie = cookieHeader
+  return verifySessionToken(getSessionToken(request));
+}
+
+export function getAuthSessionId(request: Request) {
+  const token = getSessionToken(request);
+  if (!verifySessionToken(token) || !token) return null;
+
+  const payload = token.split(".")[0];
+  if (!payload) return null;
+
+  try {
+    const decoded: unknown = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    );
+    if (
+      typeof decoded === "object" &&
+      decoded !== null &&
+      "sessionId" in decoded &&
+      typeof decoded.sessionId === "string"
+    ) {
+      return decoded.sessionId;
+    }
+
+    return createHash("sha256").update(token).digest("base64url");
+  } catch {
+    return null;
+  }
+}
+
+function getSessionToken(request: Request) {
+  const sessionCookie = request.headers
+    .get("cookie")
     ?.split(";")
     .map((cookie) => cookie.trim())
     .find((cookie) => cookie.startsWith(`${SESSION_COOKIE_NAME}=`));
 
-  return verifySessionToken(sessionCookie?.slice(SESSION_COOKIE_NAME.length + 1));
+  return sessionCookie?.slice(SESSION_COOKIE_NAME.length + 1);
 }
 
 export function sessionCookieOptions() {

@@ -1,6 +1,5 @@
-
 import { NextResponse } from "next/server";
-import { falClient, falAgent } from "@/lib/fal";
+import { falAgent, falClient } from "@/lib/fal";
 import {
   isApprovedModel,
   type GenerationOperation,
@@ -10,26 +9,56 @@ import {
   ensurePlannerSkill,
   PLANNER_SKILL_NAME,
 } from "@/lib/agent-instructions";
-import { runApprovedModel } from "@/lib/run-approved-model";
 
 const MAX_REFERENCES = 5;
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const MAX_PROMPT_LENGTH = 2_000;
 
-function responseData(response: any, referenceUrls: string[] = []) {
-  return {
-    id: response.id,
-    status: response.status,
-    output_text: response.output_text,
-    artifacts: response.artifacts,
-    final_artifacts: response.final_artifacts,
-    pending_inputs: response.pending_inputs,
-    conversation_id: response.fal?.conversation_id,
-    phase: response.fal?.phase,
-    reference_urls: referenceUrls,
-  };
+type AgentResponse = Awaited<ReturnType<typeof falAgent.run>>;
+type AgentAnswer = Parameters<typeof falAgent.responses.answer>[1]["answer"];
+type PlannerPlan = {
+  operation: GenerationOperation;
+  model: string;
+  prompt: string;
+};
+
+class AgentInputError extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 413 = 400
+  ) {
+    super(message);
+  }
 }
 
-function parsePlan(output: string) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAgentAnswer(value: unknown): value is AgentAnswer {
+  if (!isRecord(value)) return false;
+
+  if (value.kind === "approval") {
+    return value.decision === "approve" || value.decision === "reject";
+  }
+
+  return (
+    value.kind === "answers" &&
+    Array.isArray(value.answers) &&
+    value.answers.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.question_id === "string" &&
+        Array.isArray(item.selected_option_ids) &&
+        item.selected_option_ids.every(
+          (optionId) => typeof optionId === "string"
+        ) &&
+        (item.text === undefined || typeof item.text === "string")
+    )
+  );
+}
+
+function parsePlan(output: string): PlannerPlan | null {
   const cleaned = output
     .replace(/```json/gi, "")
     .replace(/```/g, "")
@@ -37,62 +66,84 @@ function parsePlan(output: string) {
 
   const start = cleaned.indexOf("{");
   const end = cleaned.lastIndexOf("}");
-
-  if (start === -1 || end === -1 || end <= start) {
-    return null;
-  }
+  if (start === -1 || end <= start) return null;
 
   try {
-    return JSON.parse(cleaned.slice(start, end + 1));
+    const parsed: unknown = JSON.parse(cleaned.slice(start, end + 1));
+    if (
+      !isRecord(parsed) ||
+      (parsed.operation !== "generate" && parsed.operation !== "edit") ||
+      typeof parsed.model !== "string" ||
+      typeof parsed.prompt !== "string" ||
+      !parsed.prompt.trim()
+    ) {
+      return null;
+    }
+
+    return {
+      operation: parsed.operation,
+      model: parsed.model,
+      prompt: parsed.prompt.trim(),
+    };
   } catch {
     return null;
   }
 }
 
-function validateReferenceUrl(value: string): string {
-  const url = new URL(value);
+function validateReferenceUrl(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new AgentInputError("A reference image URL is invalid.");
+  }
+
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new AgentInputError("A reference image URL is invalid.");
+  }
 
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("Reference URLs must use HTTP or HTTPS.");
+    throw new AgentInputError("Reference URLs must use HTTP or HTTPS.");
   }
 
   return url.toString();
 }
 
-async function uploadReferences(files: File[], urls: string[]) {
-  if (files.length + urls.length > MAX_REFERENCES) {
-    throw new Error(`You can attach up to ${MAX_REFERENCES} references.`);
+function validateReferenceCount(fileCount: number, urlCount: number) {
+  if (fileCount + urlCount > MAX_REFERENCES) {
+    throw new AgentInputError(
+      `You can attach up to ${MAX_REFERENCES} references.`
+    );
   }
+}
 
-  const uploadedUrls: string[] = [];
+async function uploadReferences(files: File[], values: unknown[]) {
+  validateReferenceCount(files.length, values.length);
+  const validatedUrls = values.map(validateReferenceUrl);
 
   for (const file of files) {
     if (!file.type.startsWith("image/")) {
-      throw new Error("Only image references are supported.");
+      throw new AgentInputError("Only image references are supported.");
     }
 
     if (file.size > MAX_FILE_SIZE) {
-      throw new Error("Each image must be 10 MB or smaller.");
+      throw new AgentInputError("Each image must be 10 MB or smaller.", 413);
     }
-
-    uploadedUrls.push(await falClient.storage.upload(file));
   }
 
-  for (const value of urls) {
-    uploadedUrls.push(validateReferenceUrl(value));
+  const referenceUrls: string[] = [];
+  for (const file of files) {
+    referenceUrls.push(await falClient.storage.upload(file));
   }
+  referenceUrls.push(...validatedUrls);
 
-  return uploadedUrls;
+  return referenceUrls;
 }
 
 function modelForOperation(
-  model: unknown,
+  model: string,
   operation: GenerationOperation
 ): string | null {
-  if (typeof model !== "string") {
-    return null;
-  }
-
   if (isApprovedModel(model, operation)) {
     return model;
   }
@@ -110,101 +161,144 @@ function modelForOperation(
     : null;
 }
 
-async function completeAgentResponse(
-  response: any,
-  referenceUrls: string[]
-) {
-  const pendingInputs = response.pending_inputs || [];
-
-  const hasPendingInput = pendingInputs.some(
-    (item: any) => item.status === "pending"
+function hasAgentExecutionOutput(response: AgentResponse) {
+  return (
+    response.fal.final_artifact_ids.length > 0 ||
+    response.output.some(
+      (item) => item.type === "fal.operation" || item.type === "fal.artifact"
+    )
   );
+}
 
-  if (hasPendingInput) {
+function responseData(
+  response: AgentResponse,
+  referenceUrls: string[],
+  plan?: PlannerPlan
+) {
+  return {
+    id: response.id,
+    status: plan ? "planned" : response.status,
+    output_text: response.output_text,
+    pending_inputs: response.pending_inputs,
+    conversation_id: response.fal.conversation_id,
+    phase: response.fal.phase,
+    reference_urls: referenceUrls,
+    ...(plan ? { plan } : {}),
+  };
+}
+
+function redactError(error: unknown) {
+  const message =
+    error instanceof Error
+      ? `${error.name}: ${error.message}`
+      : "Unknown non-Error failure.";
+  const secrets = [
+    process.env.FAL_KEY,
+    process.env.CREO_LOGIN_ID,
+    process.env.CREO_LOGIN_PASSWORD,
+    process.env.SESSION_SECRET,
+  ].filter((value): value is string => Boolean(value));
+
+  return secrets.reduce(
+    (redacted, secret) => redacted.split(secret).join("[REDACTED]"),
+    message
+  );
+}
+
+async function completeAgentResponse(
+  response: AgentResponse,
+  referenceUrls: string[],
+  approvalRejected = false
+) {
+  if (response.pending_inputs.some((item) => item.status === "pending")) {
     return NextResponse.json(responseData(response, referenceUrls));
   }
 
-  const plan = parsePlan(response.output_text || "");
+  if (hasAgentExecutionOutput(response)) {
+    console.error("CREO planner response contained an Agent operation or artifact.", {
+      responseId: response.id,
+    });
+    return NextResponse.json(
+      {
+        error:
+          "The Agent returned an uncontrolled operation or image. Please retry the request.",
+      },
+      { status: 502 }
+    );
+  }
 
+  if (response.status !== "completed") {
+    console.error("CREO planner response did not complete.", {
+      responseId: response.id,
+      status: response.status,
+    });
+    return NextResponse.json(
+      { error: "The Agent could not produce a valid plan. Please try again." },
+      { status: 502 }
+    );
+  }
+
+  const plan = parsePlan(response.output_text);
   if (!plan) {
-    return NextResponse.json(responseData(response, referenceUrls));
+    if (approvalRejected && response.status === "completed") {
+      return NextResponse.json({
+        ...responseData(response, referenceUrls),
+        status: "rejected",
+        output_text:
+          response.output_text || "Approval declined. No image was generated.",
+      });
+    }
+
+    console.error("CREO planner response did not contain a valid plan.", {
+      responseId: response.id,
+    });
+    return NextResponse.json(
+      { error: "The Agent could not produce a valid plan. Please try again." },
+      { status: 502 }
+    );
+  }
+
+  if (plan.prompt.length > MAX_PROMPT_LENGTH) {
+    console.error("CREO planner prompt exceeded the supported length.", {
+      responseId: response.id,
+    });
+    return NextResponse.json(
+      { error: "The Agent returned an invalid image plan. Please try again." },
+      { status: 502 }
+    );
+  }
+
+  if (plan.operation === "edit" && referenceUrls.length === 0) {
+    return NextResponse.json(
+      { error: "Image editing requires at least one valid reference image." },
+      { status: 400 }
+    );
   }
 
   const operation: GenerationOperation =
     referenceUrls.length > 0 ? "edit" : "generate";
   const model = modelForOperation(plan.model, operation);
-  const creativePrompt = plan.prompt;
-
   if (!model) {
+    console.error("CREO planner selected a model outside the operation allowlist.", {
+      responseId: response.id,
+      operation,
+    });
     return NextResponse.json(
-      { error: "The Agent selected a model that is not approved for this operation." },
-      { status: 400 }
-    );
-  }
-
-  if (typeof creativePrompt !== "string" || !creativePrompt.trim()) {
-    return NextResponse.json(
-      { error: "The Agent did not provide a valid generation prompt." },
-      { status: 400 }
-    );
-  }
-
-  if (operation === "edit" && referenceUrls.length === 0) {
-    return NextResponse.json(
-      { error: "Image editing requires at least one reference image." },
-      { status: 400 }
-    );
-  }
-
-  const input: Record<string, unknown> = {
-    prompt: creativePrompt.trim(),
-  };
-
-  if (operation === "edit") {
-    input.image_urls = referenceUrls;
-  }
-
-  const result = await runApprovedModel(model, operation, input);
-  const images = (result.data as any)?.images || [];
-
-  if (!Array.isArray(images) || images.length === 0) {
-    return NextResponse.json(
-      { error: "The approved model completed without returning an image." },
+      {
+        error:
+          "The Agent selected a model that is not approved for this operation. Please retry.",
+      },
       { status: 502 }
     );
   }
 
-  const artifact = {
-    id: crypto.randomUUID(),
-    type: "fal.artifact",
-    kind: "media",
-    media_type: "image",
-    revision: 1,
-    files: images
-      .filter((image: any) => typeof image.url === "string")
-      .map((image: any) => ({
-        role: "output",
-        url: image.url,
-        mime_type: image.content_type || "image/png",
-      })),
-  };
-
-  if (artifact.files.length === 0) {
-    return NextResponse.json(
-      { error: "The model response did not contain usable image URLs." },
-      { status: 502 }
-    );
-  }
-
-  return NextResponse.json({
-    ...responseData(response, referenceUrls),
-    status: "completed",
-    output_text: `Your image has been generated using ${model}.`,
-    artifacts: [artifact],
-    final_artifacts: [artifact],
-    selected_model: model,
-    operation,
-  });
+  return NextResponse.json(
+    responseData(response, referenceUrls, {
+      operation,
+      model,
+      prompt: plan.prompt,
+    })
+  );
 }
 
 export async function POST(request: Request) {
@@ -218,94 +312,97 @@ export async function POST(request: Request) {
   try {
     const contentType = request.headers.get("content-type") || "";
 
-    // Handle clarification and approval answers.
     if (contentType.includes("application/json")) {
-      const body = await request.json();
-
-      if (body.action !== "answer") {
-        return NextResponse.json(
-          { error: "Unsupported JSON request." },
-          { status: 400 }
-        );
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        throw new AgentInputError("Invalid Agent answer.");
       }
 
-      const {
-        response_id,
-        input_request_id,
-        answer,
-      } = body;
+      if (!isRecord(body) || body.action !== "answer") {
+        throw new AgentInputError("Unsupported JSON request.");
+      }
 
+      const { response_id: responseId, input_request_id: inputRequestId } =
+        body;
       if (
-        typeof response_id !== "string" ||
-        typeof input_request_id !== "string" ||
-        !answer
+        typeof responseId !== "string" ||
+        !responseId.trim() ||
+        typeof inputRequestId !== "string" ||
+        !inputRequestId.trim() ||
+        !isAgentAnswer(body.answer)
       ) {
-        return NextResponse.json(
-          { error: "Invalid Agent answer." },
-          { status: 400 }
-        );
+        throw new AgentInputError("Invalid Agent answer.");
       }
 
-      const suppliedUrls = Array.isArray(body.reference_urls)
-        ? body.reference_urls.filter(
-            (value: unknown): value is string =>
-              typeof value === "string"
-          )
-        : [];
-
-      if (suppliedUrls.length > MAX_REFERENCES) {
-        return NextResponse.json(
-          { error: `You can attach up to ${MAX_REFERENCES} references.` },
-          { status: 400 }
-        );
+      const values =
+        body.reference_urls === undefined
+          ? []
+          : Array.isArray(body.reference_urls)
+            ? body.reference_urls
+            : null;
+      if (!values) {
+        throw new AgentInputError("Reference image URLs must be a list.");
       }
 
-      const referenceUrls = suppliedUrls.map(validateReferenceUrl);
-
+      const referenceUrls = await uploadReferences([], values);
       const response = await falAgent.responses.answer(
-        response_id,
+        responseId,
         {
-          input_request_id,
-          answer,
+          input_request_id: inputRequestId,
+          answer: body.answer,
         },
-        {
-          timeoutMs: 5 * 60 * 1000,
-        }
+        { timeoutMs: 5 * 60 * 1000 }
       );
 
-      return await completeAgentResponse(response, referenceUrls);
+      const approvalRejected =
+        body.answer.kind === "approval" &&
+        body.answer.decision === "reject";
+      return await completeAgentResponse(
+        response,
+        referenceUrls,
+        approvalRejected
+      );
     }
 
-    // Handle new prompts and uploaded reference images.
-    const formData = await request.formData();
-
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      throw new AgentInputError("Invalid Agent request.");
+    }
     const promptValue = formData.get("prompt");
     const conversationValue = formData.get("conversation_id");
+    if (typeof promptValue !== "string" || !promptValue.trim()) {
+      throw new AgentInputError("Please provide a valid prompt.");
+    }
 
-    const prompt =
-      typeof promptValue === "string" ? promptValue.trim() : "";
-
-    const conversationId =
-      typeof conversationValue === "string" && conversationValue
-        ? conversationValue
-        : undefined;
-
-    if (!prompt) {
-      return NextResponse.json(
-        { error: "Please provide a valid prompt." },
-        { status: 400 }
+    const prompt = promptValue.trim();
+    if (prompt.length > MAX_PROMPT_LENGTH) {
+      throw new AgentInputError(
+        `Prompts must be ${MAX_PROMPT_LENGTH} characters or fewer.`
       );
     }
 
-    const files = formData
-      .getAll("references")
-      .filter((value): value is File => value instanceof File);
+    const conversationId =
+      typeof conversationValue === "string" && conversationValue.trim()
+        ? conversationValue.trim()
+        : undefined;
+    const fileEntries = formData.getAll("references");
+    if (!fileEntries.every((value) => value instanceof File)) {
+      throw new AgentInputError("Only image files are supported.");
+    }
 
-    const urls = formData
-      .getAll("reference_urls")
-      .filter((value): value is string => typeof value === "string");
+    const urlEntries = formData.getAll("reference_urls");
+    if (!urlEntries.every((value) => typeof value === "string")) {
+      throw new AgentInputError("A reference image URL is invalid.");
+    }
 
-    const referenceUrls = await uploadReferences(files, urls);
+    const files = fileEntries.filter(
+      (value): value is File => value instanceof File
+    );
+    const referenceUrls = await uploadReferences(files, urlEntries);
     await ensurePlannerSkill();
 
     const response = await falAgent.run(
@@ -314,10 +411,7 @@ export async function POST(request: Request) {
           {
             role: "user",
             content: [
-              {
-                type: "input_text",
-                text: prompt,
-              },
+              { type: "input_text", text: prompt },
               ...referenceUrls.map((imageUrl) => ({
                 type: "input_image" as const,
                 image_url: imageUrl,
@@ -325,30 +419,27 @@ export async function POST(request: Request) {
             ],
           },
         ],
-        ...(conversationId
-          ? { conversation: conversationId }
-          : {}),
+        ...(conversationId ? { conversation: conversationId } : {}),
         fal: {
           on_ambiguity: "ask",
           skills: [PLANNER_SKILL_NAME],
         },
       },
-      {
-        timeoutMs: 5 * 60 * 1000,
-      }
+      { timeoutMs: 5 * 60 * 1000 }
     );
 
     return await completeAgentResponse(response, referenceUrls);
   } catch (error) {
-    console.error("CREO Agent Error:", error);
+    if (error instanceof AgentInputError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.status }
+      );
+    }
 
+    console.error("CREO Agent Error:", redactError(error));
     return NextResponse.json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "Unknown Agent error.",
-      },
+      { error: "CREO could not process your request. Please try again." },
       { status: 500 }
     );
   }

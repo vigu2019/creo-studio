@@ -1,7 +1,7 @@
 
 import { NextResponse } from "next/server";
-import { falClient } from "@/lib/fal";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import { runApprovedModel } from "@/lib/run-approved-model";
 
 export const maxDuration = 300;
 
@@ -79,12 +79,10 @@ export async function POST(request: Request) {
     }
 
     // Generate one image using the approved FLUX Schnell model.
-    const result = await falClient.subscribe(MODEL, {
-      input: {
+    const result = await runApprovedModel(MODEL, "generate", {
         prompt,
         image_size: "landscape_4_3",
         num_images: 1,
-      },
     });
 
     const generatedImage = result.data.images?.[0];
@@ -116,15 +114,13 @@ export async function POST(request: Request) {
       final_artifacts: [artifact],
     });
   } catch (error) {
-    console.error("CREO image generation error:", error);
+    console.error(
+      "CREO image generation error:",
+      error instanceof Error ? error.name : "Unknown failure."
+    );
 
     return NextResponse.json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "Image generation failed. Please try again.",
-      },
+      { error: "Image generation failed. Please try again." },
       { status: 500 }
     );
   }

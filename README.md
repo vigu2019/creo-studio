@@ -1,98 +1,159 @@
 # CREO Studio
 
-CREO Studio is a Next.js 16 image-generation and reference-image editing
-application using the FAL AI SDK. The workspace and application APIs require a
-server-verified login.
+CREO Studio is a Next.js 16 and TypeScript application for AI image planning,
+generation, and reference-image editing with the FAL SDK. The browser never
+receives the FAL API key.
 
-## Local setup
+## Scope by version
 
-1. Install Node.js and npm.
-2. Create or extend `.env.local` using `.env.example` as a reference. Preserve
-   any existing `FAL_KEY` value when adding the login variables.
-3. Set the environment variables described below in `.env.local`. Do not commit
-   `.env.local` or share its values.
-4. Start the development server:
+- **Version 1 — Core workspace:** prompt-based image creation, saved
+  conversations, the FAL Agent planner, and generated-image previews.
+- **Version 2 — Assignment hardening:** login and signed sessions, separate
+  generation/edit allowlists, reference-image continuation, server-side
+  validation, and lifecycle-based progress states.
 
-   ```powershell
-   npm.cmd run dev
-   ```
+These labels organize the submission scope; they do not represent separately
+deployed releases.
 
-5. Open `http://localhost:3000/login` and sign in with `CREO_LOGIN_ID` and
-   `CREO_LOGIN_PASSWORD`.
+## Approved models
 
-Generate a session secret locally with:
+Text-to-image:
+
+- `fal-ai/flux/schnell`
+- `fal-ai/flux/dev`
+- `google/nano-banana-2.1`
+- `openai/gpt-image-2`
+
+Reference-image editing:
+
+- `google/nano-banana-2.1/edit`
+- `openai/gpt-image-2/edit`
+
+The Agent produces a plan. The server derives the operation from the presence
+of reference images, validates the selected model for that operation, and
+performs application-controlled inference through `runApprovedModel()`. The
+generation endpoint repeats operation/model validation before each model
+invocation. Editing uses the endpoint's `image_urls` input.
+
+## Fresh-clone setup
+
+Requirements: Node.js 20 or newer and npm.
+
+```powershell
+git clone https://github.com/vigu2019/creo-studio.git
+cd creo-studio
+npm ci
+Copy-Item .env.example .env.local
+```
+
+Set the following variables in your ignored `.env.local` file. Keep their
+values private and do not add a `NEXT_PUBLIC_` prefix:
+
+| Variable | Purpose |
+| --- | --- |
+| `FAL_KEY` | Server-side FAL credential for Agent and image requests. |
+| `CREO_LOGIN_ID` | Login ID checked by the server. |
+| `CREO_LOGIN_PASSWORD` | Login password checked by the server. |
+| `SESSION_SECRET` | Random session-signing secret of at least 32 bytes. |
+
+Generate a session secret locally:
 
 ```powershell
 node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
 ```
 
-Use the generated value for `SESSION_SECRET`. Keep it private; rotating it
-invalidates all existing sessions.
-
-## Environment variables
-
-| Variable | Purpose |
-| --- | --- |
-| `FAL_KEY` | Server-side FAL API credential used for image requests. |
-| `CREO_LOGIN_ID` | Login ID checked by the server. |
-| `CREO_LOGIN_PASSWORD` | Password checked by the server. |
-| `SESSION_SECRET` | Random secret of at least 32 bytes used to sign sessions. |
-
-These are server environment variables. Do not prefix them with
-`NEXT_PUBLIC_`, put their values in source control, or print them in logs.
-`FAL_KEY` is separate from the login credentials.
-
-The server uses the FAL Agent SDK's skill API to install and activate the
-versioned `creo-studio-image-planner` skill on the first new prompt. The FAL
-key must support Agent skill management. This setup does not submit an image
-generation request. Subsequent requests reuse the verified skill.
-
-## Authentication
-
-`/login` is the public sign-in page. The main workspace and API routes require a
-valid signed session. Sessions are held in an HTTP-only, SameSite=Lax cookie
-with an eight-hour lifetime; the cookie is marked Secure in production. Use
-**Log out** in the workspace to clear the browser session.
-
-This deployment uses one environment-configured login rather than individual
-accounts. Keep the password strong and unique. Since sessions are stateless,
-changing `SESSION_SECRET` invalidates every session.
-
-## Production deployment
-
-Vercel is the recommended host: the project uses the Next.js App Router, server
-route handlers, and Next.js 16 `proxy.ts`; it does not require static export or
-an additional deployment dependency. Vercel's Hobby plan is the no-cost option
-for eligible personal projects; review the current plan limits before
-deploying. No deployment has been completed or verified yet.
-
-1. Push the project to a Git provider supported by Vercel.
-2. Sign in to Vercel using your own account, import the repository, and keep
-   the detected Next.js framework and `npm run build` command.
-3. Before deploying, add `FAL_KEY`, `CREO_LOGIN_ID`,
-   `CREO_LOGIN_PASSWORD`, and `SESSION_SECRET` under the Vercel project's
-   server-side Environment Variables. Select Production (and Preview only if
-   needed). Ensure `FAL_KEY` is an Agent-capable key with Agent skill
-   management enabled. Use a strong, unique login password and a separately
-   generated session secret.
-4. Deploy using the free plan only. If Vercel requires a paid subscription or
-   payment card, stop rather than accepting it.
-5. After deployment, verify the live `/login` page, an unauthenticated redirect
-   from `/`, and a `401` from a protected API such as `/api/models`. Sign in
-   and confirm `/api/models` works with the session. Do not use a production
-   test that submits an image-generation request unless you intend to spend
-   FAL credits.
-6. Only describe deployment as complete after the production URL has been
-   opened and these authentication checks have passed.
-
-Never paste passwords, API keys, or account tokens into chat. Enter secrets
-directly in the local environment file or hosting-provider settings. Production
-authentication requires HTTPS; Vercel provides HTTPS for deployed domains.
-
-## Validation
+Start the app:
 
 ```powershell
-npm.cmd run build
+npm.cmd run dev
 ```
 
-This build does not submit image-generation requests or consume FAL credits.
+Open `http://localhost:3000/login` and sign in with the configured CREO login
+ID and password. Use **Log out** in the workspace to end the session.
+
+## Architecture and workflow
+
+1. `app/api/agent/route.ts` sends the creative brief as user content to the
+   real FAL Agent, activating the `creo-studio-image-planner` skill. Reference
+   files are uploaded to FAL storage and their URLs accompany the Agent input.
+2. The Agent may return clarification or approval requests. The browser
+   associates those pending requests and reference URLs with the saved
+   conversation so they can be resumed after switching conversations or
+   refreshing.
+3. For a valid plan, the browser submits it to `app/api/generate/route.ts`.
+   Reference images force `edit`; without references, the operation is
+   `generate`. The route checks the operation-specific allowlist and invokes
+   `runApprovedModel()` only after validation.
+4. The workspace reports planning, generation/editing, image loading,
+   clarification, approval, completion, or failure without inventing model
+   percentages. Completion is shown only after the output image loads.
+
+Conversation history, pending Agent request IDs, and the minimum reference
+URLs needed to continue an edit are stored in browser local storage. Image
+files themselves are not duplicated there. Treat shared browser profiles as
+private because reference URLs may be access-bearing URLs.
+
+A new authenticated session opens a fresh conversation while keeping earlier
+conversations available in the sidebar. Refreshing during the same session
+restores its last selected conversation. The workspace also provides prompt
+suggestions (which only fill the composer), prompt copying, full-size image
+viewing, and image download links.
+
+## Agent and security limitations
+
+On the first prompt, the server checks for the named planner skill and creates
+it if missing; later runs activate it by name. The FAL key must allow Agent
+skill management. This repository has not verified live skill installation or
+activation.
+
+The installed FAL SDK does not expose a documented per-run tool allowlist.
+Skill instructions alone cannot enforce that boundary. The application never
+returns Agent artifacts as controlled image results; after pending user input
+is resolved, it rejects Agent responses containing operation or artifact
+output. While input is pending, it returns only the input request and no
+artifacts. However, it cannot prove that the FAL Agent did not execute an
+internal tool before returning that output. This remains an unresolved
+SDK/runtime limitation; do not describe the Agent's internal execution as
+restricted to the six models.
+
+Login uses one environment-configured credential pair and an eight-hour,
+HTTP-only, SameSite=Lax signed session cookie; `Secure` is enabled in
+production. The login route limits failed attempts per observed client address
+with a temporary in-process cooldown. Serverless instances do not share this
+memory, so it is best-effort abuse protection, not durable or distributed
+rate-limiting. Use a trusted hosting proxy for forwarded client-address
+headers. Changing `SESSION_SECRET` invalidates existing sessions.
+
+Keep FAL and login secrets in server-side environment configuration. Never
+commit `.env.local`, include secrets in frontend bundles, or log credential
+values. `.env.example` contains variable names only.
+
+## Deployment
+
+Vercel is the recommended host because the application uses Next.js route
+handlers and Next.js 16 `proxy.ts`. No deployment has been completed or
+verified. For a free-tier deployment:
+
+1. Push the repository to a Git provider and import it into your own Vercel
+   account.
+2. Keep the detected Next.js build settings.
+3. Add `FAL_KEY`, `CREO_LOGIN_ID`, `CREO_LOGIN_PASSWORD`, and `SESSION_SECRET`
+   to Vercel's server-side Production environment. Add Preview values only if
+   needed. Never send these values through chat.
+4. Use the no-cost plan only. Stop if deployment requires a payment card or a
+   paid subscription.
+5. After deployment, verify `/login`, an unauthenticated redirect from `/`,
+   protected API rejection without a session, successful login, and logout.
+   Do not submit a production image request unless you intend to use FAL
+   credits.
+6. Claim deployment only after visiting and verifying the real production URL.
+
+## Safe checks
+
+```powershell
+npm.cmd run lint
+npm.cmd run build
+git diff --check
+```
+
+These checks do not submit image-generation or editing requests.

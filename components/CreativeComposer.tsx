@@ -2,6 +2,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Image from "next/image";
 
 export type CreativeReference = {
   id: string;
@@ -13,6 +14,8 @@ export type CreativeReference = {
 
 type Props = {
   disabled?: boolean;
+  prompt: string;
+  onPromptChange: (prompt: string) => void;
   onSubmit: (prompt: string, references: CreativeReference[]) => void;
 };
 
@@ -21,9 +24,10 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
 export default function CreativeComposer({
   disabled = false,
+  prompt,
+  onPromptChange,
   onSubmit,
 }: Props) {
-  const [prompt, setPrompt] = useState("");
   const [references, setReferences] = useState<CreativeReference[]>([]);
   const [imageUrl, setImageUrl] = useState("");
   const [error, setError] = useState("");
@@ -127,7 +131,7 @@ export default function CreativeComposer({
       }
     });
 
-    setPrompt("");
+    onPromptChange("");
     setReferences([]);
     setImageUrl("");
     setError("");
@@ -138,13 +142,17 @@ export default function CreativeComposer({
   }
 
   return (
-    <div className="rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-xl">
+    <div className="rounded-2xl border border-white/[0.1] bg-[#121219] p-3 shadow-[0_12px_40px_rgba(0,0,0,0.2)] transition-colors focus-within:border-violet-400/30 sm:p-4">
       {references.length > 0 && (
         <div className="mb-3">
-          <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Reference materials ({references.length}/{MAX_REFERENCES})
-          </p>
-
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-violet-300">
+              Editing with references
+            </p>
+            <span className="text-[10px] tabular-nums text-zinc-600">
+              {references.length}/{MAX_REFERENCES}
+            </span>
+          </div>
           <div className="flex flex-wrap gap-3">
             {references.map((reference) => (
               <div
@@ -152,9 +160,12 @@ export default function CreativeComposer({
                 className="group relative h-20 w-20 overflow-hidden rounded-xl border border-zinc-700 bg-zinc-950"
               >
                 {reference.type === "image" ? (
-                  <img
+                  <Image
                     src={reference.value}
                     alt={reference.name}
+                    width={128}
+                    height={128}
+                    unoptimized
                     className="h-full w-full object-cover"
                   />
                 ) : (
@@ -184,28 +195,33 @@ export default function CreativeComposer({
 
       <textarea
         value={prompt}
-        onChange={(event) => setPrompt(event.target.value)}
+        onChange={(event) => onPromptChange(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             submit();
           }
         }}
-        placeholder="Describe what you want to create..."
-        rows={3}
+        aria-label="Creative prompt"
+        placeholder={
+          references.length > 0
+            ? "Describe how you would like to edit the reference…"
+            : "Describe the image you want to create…"
+        }
+        rows={2}
         disabled={disabled}
-        className="w-full resize-none bg-transparent px-2 py-2 text-sm outline-none placeholder:text-zinc-500 disabled:opacity-50"
+        className="max-h-40 min-h-16 w-full resize-y bg-transparent px-2 py-2 text-sm leading-6 text-zinc-100 outline-none placeholder:text-zinc-600 disabled:opacity-50"
       />
 
-      <div className="mt-2 space-y-2 border-t border-zinc-800 pt-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="mt-2 space-y-3 border-t border-white/[0.07] pt-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
           <button
             type="button"
             onClick={() => fileInput.current?.click()}
             disabled={disabled || references.length >= MAX_REFERENCES}
-            className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-2.5 text-xs font-medium text-zinc-300 transition hover:border-violet-400/30 hover:bg-white/[0.04] disabled:opacity-40 sm:py-2"
           >
-            <span className="mr-1">＋</span>
+            <span aria-hidden="true" className="text-sm leading-none">＋</span>
             Add image
           </button>
 
@@ -230,16 +246,17 @@ export default function CreativeComposer({
                 addImageUrl();
               }
             }}
-            placeholder="Paste image URL..."
+            aria-label="Reference image URL"
+            placeholder="Paste an image URL"
             disabled={disabled || references.length >= MAX_REFERENCES}
-            className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs outline-none focus:border-violet-500 disabled:opacity-50"
+            className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-black/20 px-3 py-2.5 text-xs outline-none transition placeholder:text-zinc-600 focus:border-violet-400/50 disabled:opacity-50 sm:py-2"
           />
 
           <button
             type="button"
             onClick={addImageUrl}
             disabled={disabled || !imageUrl.trim() || references.length >= MAX_REFERENCES}
-            className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40"
+            className="rounded-lg border border-white/[0.1] px-3 py-2.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.05] disabled:opacity-40 sm:py-2"
           >
             Add URL
           </button>
@@ -248,18 +265,30 @@ export default function CreativeComposer({
             type="button"
             onClick={submit}
             disabled={!prompt.trim() || disabled}
-            className="ml-auto rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-medium transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-violet-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400 disabled:cursor-not-allowed disabled:opacity-40 sm:ml-auto"
           >
-            {disabled ? "Working..." : "Create"}
+            {disabled
+              ? "Working…"
+              : references.length > 0
+                ? "Edit image"
+                : "Create image"}
+            {!disabled && (
+              <span aria-hidden="true" className="text-base leading-none">
+                ↗
+              </span>
+            )}
           </button>
         </div>
 
         {error && (
-          <p className="text-xs text-red-400">{error}</p>
+          <p className="text-xs text-red-300" role="alert">{error}</p>
         )}
 
-        <p className="text-[11px] text-zinc-500">
-          Add up to 5 image references (10 MB each). Press Enter to create.
+        <p className="text-[10px] leading-4 text-zinc-600">
+          {references.length > 0
+            ? "Reference images guide the edit. Add up to five images or image URLs (10 MB per file)."
+            : "Add a reference image to guide an edit, or create from text alone."}{" "}
+          <span className="hidden sm:inline">Press Enter to send, Shift+Enter for a new line.</span>
         </p>
       </div>
     </div>
