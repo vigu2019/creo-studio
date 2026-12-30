@@ -6,6 +6,10 @@ import {
   type GenerationOperation,
 } from "@/lib/approved-models";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import {
+  ensurePlannerSkill,
+  PLANNER_SKILL_NAME,
+} from "@/lib/agent-instructions";
 import { runApprovedModel } from "@/lib/run-approved-model";
 
 const MAX_REFERENCES = 5;
@@ -79,54 +83,6 @@ async function uploadReferences(files: File[], urls: string[]) {
   }
 
   return uploadedUrls;
-}
-
-function makePlannerPrompt(userPrompt: string, hasReferences: boolean) {
-  const example = hasReferences
-    ? `{
-  "operation": "edit",
-  "model": "google/nano-banana-2.1/edit",
-  "prompt": "A complete, detailed image-editing prompt"
-}`
-    : `{
-  "operation": "generate",
-  "model": "google/nano-banana-2.1",
-  "prompt": "A complete, detailed image-generation prompt"
-}`;
-
-  return `${userPrompt}
-
-You are CREO Studio's creative planning agent.
-
-Your responsibility is to understand the user's creative intent, ask clarification questions when essential details are missing, and produce a final generation plan.
-
-Do not generate images yourself. Do not execute generation tools. Actual image generation is handled separately by the CREO Studio server.
-
-When clarification is needed, ask concise questions and wait for the user's answers.
-
-When the request is clear, return ONLY a valid JSON object in this exact structure:
-
-${example}
-
-The operation must be either "generate" or "edit".
-
-For text-to-image, you may select only:
-- fal-ai/flux/schnell
-- fal-ai/flux/dev
-- google/nano-banana-2.1
-- openai/gpt-image-2
-
-For image editing, you may select only:
-- google/nano-banana-2.1/edit
-- openai/gpt-image-2/edit
-
-Reference images attached to this request: ${hasReferences ? "Yes" : "No"}.
-
-When reference images are attached, the operation must be "edit" and the model must be one of the approved editing models. When no reference images are attached, the operation must be "generate" and the model must be one of the approved text-to-image models.
-
-Never select a model outside the six listed above. Do not include markdown fences or additional commentary around the final JSON.
-
-Preserve the user's creative intent and any instructions to keep specific parts of a reference image unchanged.`;
 }
 
 function modelForOperation(
@@ -350,6 +306,7 @@ export async function POST(request: Request) {
       .filter((value): value is string => typeof value === "string");
 
     const referenceUrls = await uploadReferences(files, urls);
+    await ensurePlannerSkill();
 
     const response = await falAgent.run(
       {
@@ -359,7 +316,7 @@ export async function POST(request: Request) {
             content: [
               {
                 type: "input_text",
-                text: makePlannerPrompt(prompt, referenceUrls.length > 0),
+                text: prompt,
               },
               ...referenceUrls.map((imageUrl) => ({
                 type: "input_image" as const,
@@ -373,6 +330,7 @@ export async function POST(request: Request) {
           : {}),
         fal: {
           on_ambiguity: "ask",
+          skills: [PLANNER_SKILL_NAME],
         },
       },
       {

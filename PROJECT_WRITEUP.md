@@ -31,6 +31,13 @@ None should use a `NEXT_PUBLIC_` prefix. Do not commit their values or include
 them in logs. Changing `SESSION_SECRET` invalidates all existing sessions.
 `.env.example` lists the variable names without secret values.
 
+On the first new prompt, the server installs and activates the versioned
+`creo-studio-image-planner` skill through the FAL Agent SDK. The configured
+`FAL_KEY` must have Agent skill-management access. This operation manages Agent
+instructions; it does not invoke an image-generation or editing endpoint. The
+server verifies any existing skill's exact name and instruction body before
+activating it.
+
 ## Deployment preparation
 
 Vercel is the recommended deployment target because it supports Next.js 16,
@@ -50,8 +57,8 @@ performed.
    Next.js settings and `npm run build`.
 3. Add `FAL_KEY`, `CREO_LOGIN_ID`, `CREO_LOGIN_PASSWORD`, and `SESSION_SECRET`
    to the project's server-side Production environment (and Preview only if
-   desired). Generate a fresh session secret locally. Never send these values
-   through chat.
+   desired). Ensure the FAL key has Agent skill-management access. Generate a
+   fresh session secret locally. Never send these values through chat.
 4. Deploy on the no-cost plan only. Do not add a paid subscription or payment
    card; stop if the provider requires either.
 5. Open the production URL and verify:
@@ -77,6 +84,9 @@ consuming FAL credits is explicitly intended.
   sessions; a copied session token remains valid until expiration or rotation.
 - Keep authentication checks in API handlers as well as `proxy.ts`, so API
   authorization does not depend solely on routing configuration.
+- Agent instructions are installed as a verified FAL Agent skill. The creative
+  brief is sent only in a user-role input block; it is not interpolated into
+  privileged instruction text. The FAL content screen remains enabled.
 
 ## Progress indicator
 

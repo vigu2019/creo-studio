@@ -42,6 +42,11 @@ These are server environment variables. Do not prefix them with
 `NEXT_PUBLIC_`, put their values in source control, or print them in logs.
 `FAL_KEY` is separate from the login credentials.
 
+The server uses the FAL Agent SDK's skill API to install and activate the
+versioned `creo-studio-image-planner` skill on the first new prompt. The FAL
+key must support Agent skill management. This setup does not submit an image
+generation request. Subsequent requests reuse the verified skill.
+
 ## Authentication
 
 `/login` is the public sign-in page. The main workspace and API routes require a
@@ -67,8 +72,9 @@ deploying. No deployment has been completed or verified yet.
 3. Before deploying, add `FAL_KEY`, `CREO_LOGIN_ID`,
    `CREO_LOGIN_PASSWORD`, and `SESSION_SECRET` under the Vercel project's
    server-side Environment Variables. Select Production (and Preview only if
-   needed). Use a strong, unique login password and a separately generated
-   session secret.
+   needed). Ensure `FAL_KEY` is an Agent-capable key with Agent skill
+   management enabled. Use a strong, unique login password and a separately
+   generated session secret.
 4. Deploy using the free plan only. If Vercel requires a paid subscription or
    payment card, stop rather than accepting it.
 5. After deployment, verify the live `/login` page, an unauthenticated redirect
