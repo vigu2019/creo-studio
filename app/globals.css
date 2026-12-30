@@ -24,3 +24,33 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+.creo-progress-track {
+  position: relative;
+  overflow: hidden;
+}
+
+.creo-progress-indeterminate {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 35%;
+  animation: creo-progress-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes creo-progress-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(385%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .creo-progress-indeterminate {
+    animation: none;
+    transform: translateX(90%);
+  }
+}
